@@ -1,0 +1,30 @@
+---Non_Anom- Offer distribtion
+
+WITH base AS (
+  SELECT DISTINCT *
+  FROM `prod-ck-analytics-data-99.user_tanvi_mane.NP_plus_variants_anom_July_wnp_v3_new_contentidlevel`
+  WHERE contentid = 'FairSquare02LB'
+    AND varianttag is null
+    and exc_plus>1
+    and vantagescoreband not in ('<600','600-619','620-639','640-659')
+),
+
+offer_counts_per_impression AS (
+  SELECT
+    impressionid,
+    SUM(CASE WHEN exc_plus > 1 THEN 1 ELSE 0 END) AS offer_count
+  FROM base
+  GROUP BY impressionid
+),
+
+distribution AS (
+  SELECT
+    offer_count,
+    COUNT(DISTINCT impressionid) AS num_impressionids
+  FROM offer_counts_per_impression
+  GROUP BY offer_count
+)
+
+SELECT *
+FROM distribution
+ORDER BY offer_count;

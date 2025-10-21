@@ -1,0 +1,182 @@
+CREATE OR REPLACE TABLE `prod-ck-analytics-data-99.user_tanvi_mane.NP_plus_variants_anom_15Aug-10Sept_wnp_v2_tryNew` AS
+
+
+WITH allowlist AS (
+  SELECT contentid
+  FROM UNNEST([
+    'CCCreditOneBank09','CCCreditOneBank06','CCCreditOneBank10','CCCreditShop01',
+    'ccmerrickbank1304','ccsofi01','ccsofi02','FairSquare06LB',
+    'FairSquare03LB','FairSquare02LB','missionlane05'
+  ]) AS contentid
+),
+
+category AS (
+  SELECT DISTINCT t.contentid
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_event_ext` t
+  WHERE SAFE_CAST(t.eventdate AS DATE) BETWEEN '2025-08-15' AND '2025-09-10'
+    AND t.vertical = 'Credit Cards'
+    AND (
+      t.lbcategory_click IN ('BT','Cobrand Elite','Cobrand','Rewards','Cashback',
+                             'Super Elite','Elite','Near Prime Cashback','Near Prime Rewards')
+      OR t.contentid IN (SELECT contentid FROM allowlist)
+    )
+),
+
+-- Same semantics as your original: allowlist ∩ category (present in July)
+contentIDs AS (
+  SELECT DISTINCT c.contentid
+  FROM category c
+  JOIN allowlist a USING (contentid)
+),
+
+-- De-duped lbcategory_click at (date, contentid) grain for clean join
+t_cat AS (
+  SELECT DISTINCT
+    SAFE_CAST(eventdate AS DATE) AS eventdate,
+    contentid,
+    lbcategory_click
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_event_ext`
+  WHERE SAFE_CAST(eventdate AS DATE) BETWEEN '2025-08-15' AND '2025-09-10'
+    AND vertical = 'Credit Cards'
+),
+
+partner AS (
+  SELECT DISTINCT contentid, partner
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_event_ext`
+  WHERE SAFE_CAST(eventdate AS DATE) BETWEEN '2025-08-15' AND '2025-09-10'
+),
+
+eligibility_retention AS (
+  SELECT
+    SAFE_CAST(eventdate AS DATE) AS eventdate,
+    CAST(dwnumericid AS STRING) AS numericid,
+    contentid,
+    CAST(offer_variant AS STRING) AS offer_variant_str,
+    CASE WHEN offer_variant IS NULL THEN 0 ELSE CAST(offer_variant AS INT64) END AS offer_variant_int,
+    APPLICATION_to_APPROVAL_Pricing,
+    APPLICATION_to_APPROVAL_Eligibility
+  FROM `prod-ck-abl-data-53.pa.eligibility_retention`
+  WHERE SAFE_CAST(eventdate AS DATE) BETWEEN '2025-08-15' AND '2025-09-10'
+),
+
+-- CRITICAL: restrict TakeCCOffer to July to avoid scanning the whole event table
+take_offer AS (
+  SELECT DISTINCT
+    COALESCE(parent_impressionid, impressionId) AS join_impid,
+    variantTag
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_event_ext`
+  WHERE eventcode = 'TakeCCOffer'
+    AND SAFE_CAST(eventdate AS DATE) BETWEEN '2025-08-15' AND '2025-09-10'
+),
+
+-- 2) Members block (logic unchanged; anti-join to exclude contentIDs)
+members AS (
+  SELECT 
+    e.eventdate,
+    e.numericid,
+    COUNT(DISTINCT CASE
+      WHEN e.APPLICATION_to_APPROVAL_Pricing >= 1
+           AND ci.contentid IS NULL THEN p.partner
+    END) AS outstanding_plus,
+
+    COUNT(DISTINCT CASE
+      WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.25)
+           AND ci.contentid IS NULL THEN p.partner
+    END) AS fair_plus,
+
+    COUNT(DISTINCT CASE
+      WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.50)
+           AND ci.contentid IS NULL THEN p.partner
+    END) AS good_plus,
+
+    COUNT(DISTINCT CASE
+      WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.65)
+           AND ci.contentid IS NULL THEN p.partner
+    END) AS vgood_plus,
+
+    COUNT(DISTINCT CASE
+      WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.80)
+           AND ci.contentid IS NULL THEN p.partner
+    END) AS exc_plus
+
+  FROM eligibility_retention e
+  JOIN category c
+    ON e.contentid = c.contentid
+  LEFT JOIN partner p
+    ON e.contentid = p.contentid
+  LEFT JOIN t_cat t
+    ON e.contentid = t.contentid
+   AND e.eventdate = t.eventdate
+  LEFT JOIN contentIDs ci
+    ON e.contentid = ci.contentid   -- exclude allowlisted IDs present in July
+  GROUP BY 1,2
+),
+
+-- 3) Conversions (join category first to shrink, date-filtered window)
+ftre_conversions AS (
+  SELECT
+    CAST(f.numericid AS STRING) AS numericid,
+    f.impressionid,
+    SAFE_CAST(f.clickdate AS DATE) AS clickdate,
+    f.financedate,
+    f.tuscore,
+    f.partner,
+    f.lbcategory_click AS category,
+    f.contentid,
+    toff.variantTag,
+    CASE 
+    WHEN e.offer_variant_int IS NULL THEN 0
+    ELSE CAST(e.offer_variant_int AS BIGINT)
+  END AS offer_variant,
+    f.approvalbadge,
+    f.amount,
+    f.isLBdiscount_external,
+    f.islightbox
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_revenue_ext` f
+  JOIN category c
+    ON f.contentid = c.contentid
+  LEFT JOIN take_offer toff
+    ON toff.join_impid = f.impressionId
+  LEFT JOIN eligibility_retention e
+    ON f.contentid = e.contentid
+   AND SAFE_CAST(f.clickdate AS DATE) = e.eventdate
+   AND CAST(f.numericid AS STRING)   = e.numericid
+   AND toff.variantTag               = e.offer_variant_str
+  WHERE f.country  = 'US'
+    AND f.vertical = 'Credit Cards'
+    AND f.isconversion <> 0
+    AND SAFE_CAST(f.clickdate AS DATE) BETWEEN '2025-08-15' AND '2025-09-10'
+)
+
+-- 4) Final
+SELECT
+  f.numericid,
+   f.impressionid,
+  f.clickdate, 
+  f.financedate, 
+  f.tuscore, 
+  f.partner, 
+  f.category, 
+  f.contentid, 
+  f.variantTag, 
+  f.offer_variant, 
+  f.approvalbadge, 
+  m.fair_plus, 
+  m.good_plus, 
+  m.vgood_plus, 
+  m.exc_plus, 
+  m.outstanding_plus,
+  CASE
+    WHEN (f.approvalbadge IN ('Pre-Approved','Pre-Selected','Outstanding','Guarantee')
+          OR f.isLBdiscount_external = 1
+          OR f.islightbox = TRUE) AND m.outstanding_plus = 1 THEN 'Y'
+    WHEN f.approvalbadge = 'Excellent' AND m.exc_plus = 1 THEN 'Y'
+    WHEN f.approvalbadge = 'Very Good' AND m.vgood_plus = 1 THEN 'Y'
+    WHEN f.approvalbadge = 'Good'      AND m.good_plus  = 1 THEN 'Y'
+    WHEN f.approvalbadge = 'Fair'      AND m.fair_plus  = 1 THEN 'Y'
+    ELSE 'N'
+  END AS Anomalous_Flag
+FROM ftre_conversions f
+LEFT JOIN members m
+  ON f.numericid = m.numericid
+ AND f.clickdate = m.eventdate;

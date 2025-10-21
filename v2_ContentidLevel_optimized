@@ -1,0 +1,121 @@
+CREATE OR REPLACE TABLE `prod-ck-analytics-data-99.user_tanvi_mane.NP_plus_variants_anom_July_wnp_v2_new_optimized_contentidlevel` AS
+
+WITH category AS (
+  SELECT DISTINCT contentid
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_event_ext`
+  WHERE SAFE_CAST(eventdate AS DATE) BETWEEN '2025-07-01' AND '2025-07-31'
+    AND vertical = 'Credit Cards'
+    AND (
+      lbcategory_click IN ('BT','Cobrand Elite','Cobrand','Rewards','Cashback','Super Elite','Elite','Near Prime Cashback','Near Prime Rewards')
+      OR contentID IN ('CCCreditOneBank09','CCCreditOneBank06','CCCreditOneBank10','CCCreditShop01','ccmerrickbank1304','ccsofi01','ccsofi02','FairSquare06LB','FairSquare03LB','FairSquare02LB','missionlane05')
+    )
+),
+
+contentIDs AS (
+  SELECT DISTINCT contentID
+  FROM category
+  WHERE contentID IN ('CCCreditOneBank09','CCCreditOneBank06','CCCreditOneBank10','CCCreditShop01','ccmerrickbank1304','ccsofi01','ccsofi02','FairSquare06LB','FairSquare03LB','FairSquare02LB','missionlane05')
+),
+
+partner_category AS (
+  SELECT DISTINCT contentid, partner, lbcategory_click
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_event_ext`
+  WHERE SAFE_CAST(eventdate AS DATE) BETWEEN '2025-07-01' AND '2025-07-31'
+    AND vertical = 'Credit Cards'
+),
+
+eligibility_retention AS (
+  SELECT
+    SAFE_CAST(eventdate AS DATE) AS eventdate,
+    CAST(dwnumericid AS STRING) AS numericid,
+    contentid,
+    offer_variant,
+    APPLICATION_to_APPROVAL_Pricing,
+    APPLICATION_to_APPROVAL_Eligibility
+  FROM `prod-ck-abl-data-53.pa.eligibility_retention`
+  WHERE SAFE_CAST(eventdate AS DATE) BETWEEN '2025-07-01' AND '2025-07-31'
+),
+
+members AS (
+  SELECT
+    e.eventdate,
+    e.numericid,
+    pc.lbcategory_click,
+    pc.partner,
+    pc.contentid,
+    COUNT(DISTINCT CASE WHEN e.APPLICATION_to_APPROVAL_Pricing >= 1 AND cid.contentID IS NULL THEN pc.contentid END) AS outstanding_plus,
+    COUNT(DISTINCT CASE WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.25) AND cid.contentID IS NULL THEN pc.contentid END) AS fair_plus,
+    COUNT(DISTINCT CASE WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.50) AND cid.contentID IS NULL THEN pc.contentid END) AS good_plus,
+    COUNT(DISTINCT CASE WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.65) AND cid.contentID IS NULL THEN pc.contentid END) AS vgood_plus,
+    COUNT(DISTINCT CASE WHEN (e.APPLICATION_to_APPROVAL_Pricing >= 1 OR e.APPLICATION_to_APPROVAL_Eligibility >= 0.80) AND cid.contentID IS NULL THEN pc.contentid END) AS exc_plus
+  FROM eligibility_retention e
+  LEFT JOIN partner_category pc ON e.contentid = pc.contentid
+  LEFT JOIN contentIDs cid ON e.contentid = cid.contentID
+  WHERE e.contentid IN (SELECT contentid FROM category)
+  GROUP BY 1, 2, 3, 4, 5
+),
+
+ftre_conversions AS (
+  SELECT
+    CAST(f.numericid AS STRING) AS numericid,
+    f.impressionid,
+    f.contentid,
+    f.partner,
+    SAFE_CAST(f.clickdate AS DATE) AS clickdate,
+    f.financedate,
+    f.tuscore,
+    f.approvalbadge,
+    f.lbcategory_click AS category,
+    f.amount,
+    f.isLBdiscount_external,
+    f.islightbox,
+    ftee.variantTag,
+    COALESCE(CAST(e.offer_variant AS INT64), 0) AS offer_variant
+  FROM `prod-ck-abl-data-53.dw.fact_tracking_revenue_ext` f
+  LEFT JOIN `prod-ck-abl-data-53.dw.fact_tracking_event_ext` ftee
+    ON COALESCE(ftee.parent_impressionid, ftee.impressionId) = f.impressionId
+    AND ftee.eventcode IN ('TakeCCOffer')
+  LEFT JOIN eligibility_retention e
+    ON f.contentid = e.contentid
+    AND SAFE_CAST(f.clickdate AS DATE) = e.eventdate
+    AND CAST(f.numericid AS STRING) = e.numericid
+    AND ftee.variantTag = CAST(e.offer_variant AS STRING)
+  WHERE f.country = 'US'
+    AND f.vertical = 'Credit Cards'
+    AND f.contentid IN (SELECT contentid FROM category)
+    AND f.isconversion <> 0
+    AND SAFE_CAST(f.clickdate AS DATE) BETWEEN '2025-07-01' AND '2025-07-31'
+)
+
+SELECT
+  f.numericid,
+  f.impressionid,
+  f.clickdate,
+  f.financedate,
+  f.tuscore,
+  f.partner,
+  f.category,
+  f.contentid,
+  f.variantTag,
+  f.offer_variant,
+  f.approvalbadge,
+  m.lbcategory_click AS member_lbcategory_click,
+  m.partner AS member_partner,
+  m.contentid AS member_contentid,
+  m.fair_plus,
+  m.good_plus,
+  m.vgood_plus,
+  m.exc_plus,
+  m.outstanding_plus,
+  CASE
+    WHEN (approvalBadge IN ('Pre-Approved','Pre-Selected','Outstanding', 'Guarantee') OR isLBdiscount_external = 1 OR islightbox = TRUE) AND outstanding_plus = 1 THEN 'Y'
+    WHEN approvalbadge = 'Excellent' AND exc_plus = 1 THEN 'Y'
+    WHEN approvalbadge = 'Very Good' AND vgood_plus = 1 THEN 'Y'
+    WHEN approvalbadge = 'Good' AND good_plus = 1 THEN 'Y'
+    WHEN approvalbadge = 'Fair' AND fair_plus = 1 THEN 'Y'
+    ELSE 'N'
+  END AS Anomalous_Flag
+FROM ftre_conversions f
+LEFT JOIN members m
+  ON f.numericid = m.numericid
+  AND f.clickdate = m.eventdate;
