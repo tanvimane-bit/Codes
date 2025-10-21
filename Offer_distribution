@@ -1,0 +1,64 @@
+WITH base AS (
+  SELECT DISTINCT *
+  FROM `prod-ck-analytics-data-99.user_tanvi_mane.NP_plus_variants_anom_July_wnp_v3_new_contentidlevel`
+  WHERE contentid = 'FairSquare02LB'
+    AND varianttag is null
+    AND exc_plus > 1
+    and vantagescoreband not in ('<600','600-619','620-639','640-659')
+),
+
+offer_counts_per_impression AS (
+  SELECT
+    impressionid,
+    COUNT(*) AS offer_count
+  FROM base
+  GROUP BY impressionid
+),
+
+filtered_base AS (
+  SELECT b.*
+  FROM base b
+  JOIN offer_counts_per_impression oc
+    ON b.impressionid = oc.impressionid
+  WHERE oc.offer_count BETWEEN 1 AND 5
+),
+
+-- Rank contentids per impression by frequency (most frequent first)
+ranked_contentids AS (
+  SELECT
+    impressionid,
+    member_contentid,
+    COUNT(*) AS freq
+  FROM filtered_base
+  GROUP BY impressionid, member_contentid
+),
+
+agg_contentids AS (
+  SELECT
+    impressionid,
+    COUNT(*) AS offer_count,
+    ARRAY_AGG(member_contentid ORDER BY freq DESC, member_contentid) AS contentid_array,
+    ARRAY_TO_STRING(ARRAY_AGG(member_contentid ORDER BY freq DESC, member_contentid), ' and ') AS contentid_combo
+  FROM ranked_contentids
+  GROUP BY impressionid
+)
+
+SELECT
+  offer_count,
+  contentid_array[SAFE_OFFSET(0)] AS member_contentid_1,
+  contentid_array[SAFE_OFFSET(1)] AS member_contentid_2,
+  contentid_array[SAFE_OFFSET(2)] AS member_contentid_3,
+  contentid_array[SAFE_OFFSET(3)] AS member_contentid_4,
+  contentid_array[SAFE_OFFSET(4)] AS member_contentid_5,
+  contentid_combo,
+  COUNT(*) AS num_impressionids
+FROM agg_contentids
+GROUP BY
+  offer_count,
+  member_contentid_1,
+  member_contentid_2,
+  member_contentid_3,
+  member_contentid_4,
+  member_contentid_5,
+  contentid_combo
+ORDER BY offer_count, num_impressionids DESC;
